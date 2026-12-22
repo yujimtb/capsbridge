@@ -418,6 +418,14 @@ func log(_ s: String) {
 }
 
 let MAGIC: Int64 = 0xCA95B21D
+// v10-prod (2026-12-22, Yuji decision): PRODUCTION mode. The v9 gesture probe
+// concluded (scripted test 2026-12-21: no separable Mac-side signature for
+// 3/4-finger gestures or pinch/spread over UC), so all probe-only machinery is
+// OFF: no listen-only probe tap (g9 full-dump logging), no NSEvent gesture
+// monitor, no per-event scroll/scrollamp/scrollx logging. What remains is the
+// production behavior only: Caps toggle (press-trigger, TIS + kana/eisu +
+// re-assert) and scrollbridge v8.7.2. Flip to true to re-enable probing.
+let probeEnabled = false
 var scrollCount: Int64 = 0
 var mainTapPort: CFMachPort? = nil
 var probeTapPort: CFMachPort? = nil
@@ -437,6 +445,11 @@ func probeDetailAllowed(_ raw: UInt32) -> Bool {
     if c < 120 { probeWindowLogged[raw] = c + 1; return true }
     return false
 }
+// v9-gesture-probe (LOG-ONLY): global incrementing index for the g9 line
+// family in the probe tap, so bursts can be aligned to the user's timed
+// gesture script; plus a per-type detail cap counter for dragged events.
+var g9Index: Int64 = 0
+var g9DragLogged: [UInt32: Int] = [:]
 var moveCount: Int = 0
 var fnWasOn = false
 var fnToggled = false
@@ -1234,6 +1247,26 @@ func fieldDump(_ event: CGEvent) -> String {
     return parts.joined(separator: " ")
 }
 
+func g9FieldDump(_ event: CGEvent) -> String {
+    // v9-gesture-probe: scan ALL raw fields 0...130, integer and double.
+    // The double scan uses a magnitude floor (1e-100): integer fields read
+    // back through the double accessor come out as denormal bit patterns
+    // (~1e-307) and would print as noise on every line; any real double
+    // payload (phases, fractional deltas, magnification) is far above it.
+    var parts: [String] = []
+    for raw in UInt32(0)...UInt32(130) {
+        guard let f = CGEventField(rawValue: raw) else { continue }
+        let v = event.getIntegerValueField(f)
+        if v != 0 { parts.append("i\(raw)=\(v)") }
+    }
+    for raw in UInt32(0)...UInt32(130) {
+        guard let f = CGEventField(rawValue: raw) else { continue }
+        let v = event.getDoubleValueField(f)
+        if v != 0.0 && abs(v) >= 1e-100 { parts.append("d\(raw)=\(String(format: "%.4f", v))") }
+    }
+    return parts.joined(separator: " ")
+}
+
 let mask: CGEventMask =
     (1 << CGEventType.keyDown.rawValue) |
     (1 << CGEventType.keyUp.rawValue) |
@@ -1294,7 +1327,7 @@ let callback: CGEventTapCallBack = { proxy, type, event, refcon in
         } else if sender > sbSenderThreshold && mom == 0 && !sbNativeSenders.contains(sender) {
             sbCancelTail(reason: "touch-follow", detail: "sp=\(sp99) sender=\(sender)")
         }
-        log("scroll #\(scrollCount) cont=\(isCont) d1=\(d1) d2=\(d2) pd1=\(pd1) pd2=\(pd2) fpd1=\(String(format: "%.3f", fpd1)) fpd2=\(String(format: "%.3f", fpd2)) mom=\(mom) sp=\(sp99) srcUD=\(srcUD) pid=\(pid) sender=\(sender)")
+        if probeEnabled { log("scroll #\(scrollCount) cont=\(isCont) d1=\(d1) d2=\(d2) pd1=\(pd1) pd2=\(pd2) fpd1=\(String(format: "%.3f", fpd1)) fpd2=\(String(format: "%.3f", fpd2)) mom=\(mom) sp=\(sp99) srcUD=\(srcUD) pid=\(pid) sender=\(sender)") }
         // --- v8 target selection ---
         if mom != 0 && sender != 0 { sbNativeSenders.insert(sender) } // momentum => native, learned permanently
         let learnedNative = sbNativeSenders.contains(sender)
@@ -1376,7 +1409,7 @@ let callback: CGEventTapCallBack = { proxy, type, event, refcon in
                     event.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: epd2)
                     sbVerifyRewrite(event, pd1: epd1, pd2: epd2, fpd1: efpd1, fpd2: efpd2, d1: gd1, d2: gd2)
                     scrollAmpCount += 1
-                    if scrollAmpCount <= 200 || scrollAmpCount % 100 == 0 {
+                    if probeEnabled && (scrollAmpCount <= 200 || scrollAmpCount % 100 == 0) {
                         log("scrollamp #\(scrollAmpCount) pd1 \(spd1)->\(epd1) pd2 \(spd2)->\(epd2) m=\(String(format: "%.3f", ampMul)) taper=\(String(format: "%.3f", taperMul)) prog=\(String(format: "%.3f", progMul)) key=\(ampMax) sm=\(smOut != nil ? 1 : 0)")
                     }
                 }
@@ -1400,7 +1433,7 @@ let callback: CGEventTapCallBack = { proxy, type, event, refcon in
                 sbRequestTailFromClose()
             }
         }
-        if scrollCount <= 100 { // v8: scan window reduced from 300 to cut log spam
+        if probeEnabled && scrollCount <= 100 { // v8: scan window reduced from 300 to cut log spam
             // v7-probe Q1: full raw-field scan, excluding fields already logged above.
             let already: Set<UInt32> = [
                 CGEventField.scrollWheelEventDeltaAxis1.rawValue,
@@ -1535,6 +1568,55 @@ let probeCallback: CGEventTapCallBack = { proxy, type, event, refcon in
         }
         return Unmanaged.passUnretained(event)
     }
+    // v9-gesture-probe (LOG-ONLY superset): full-detail capture for the
+    // event families that could carry a UC multi-finger signature —
+    // gesture-range raw types, mouse button down/up (button number +
+    // click state), and dragged events. This tap is listen-only; nothing
+    // here modifies or swallows any event, and the main tap's production
+    // paths are untouched. Gate B (19:27) tested 3-finger SWIPES only and
+    // read a narrower field set; taps, physical clicks, 4-finger and
+    // pinch/spread were never captured at this depth.
+    let g9GestureTypes: Set<UInt32> = [18, 19, 20, 29, 30, 31, 32, 34]
+    let g9ButtonTypes: Set<UInt32> = [1, 2, 3, 4, 25, 26]
+    let g9DragTypes: Set<UInt32> = [6, 7, 27]
+    if g9GestureTypes.contains(raw) || g9ButtonTypes.contains(raw) || g9DragTypes.contains(raw) {
+        var g9Allow = true
+        if g9DragTypes.contains(raw) {
+            // Dragged events can arrive at pointer rate during normal use;
+            // detail-log the first 2000 per type, then count-only.
+            let c = (g9DragLogged[raw] ?? 0) + 1
+            g9DragLogged[raw] = c
+            g9Allow = c <= 2000
+            if c > 2000 && c % 2000 == 0 { log("g9 drag raw=\(raw) count=\(c) (detail capped)") }
+        }
+        if g9Allow {
+            g9Index += 1
+            let btn = event.getIntegerValueField(.mouseEventButtonNumber)
+            let click = event.getIntegerValueField(.mouseEventClickState)
+            let sender = event.getIntegerValueField(CGEventField(rawValue: 87)!)
+            let loc = event.location
+            var nsInfo = ""
+            if let ns = NSEvent(cgEvent: event) {
+                // Same v6 safety rule: magnification only on .magnify,
+                // rotation only on .rotate — anything else aborts.
+                nsInfo = " nsType=\(ns.type.rawValue) nsSubtype=\(ns.subtype.rawValue)"
+                if ns.type == .magnify { nsInfo += " mag=\(String(format: "%.4f", ns.magnification))" }
+                if ns.type == .rotate { nsInfo += " rot=\(String(format: "%.2f", ns.rotation))" }
+                nsInfo += " ndx=\(String(format: "%.3f", ns.deltaX)) ndy=\(String(format: "%.3f", ns.deltaY)) ndz=\(String(format: "%.3f", ns.deltaZ))"
+            }
+            log("g9 #\(g9Index) raw=\(raw) ts=\(event.timestamp) flags=0x\(String(event.flags.rawValue, radix: 16)) sender=\(sender) loc=(\(Int(loc.x)),\(Int(loc.y))) btn=\(btn) click=\(click)\(nsInfo) \(g9FieldDump(event))")
+        }
+        return Unmanaged.passUnretained(event)
+    }
+    if raw == 10 || raw == 11 || raw == 12 {
+        // keyDown/keyUp/flagsChanged: compact g9 line so keyboard traffic
+        // is also placed in the same index/timestamp space as the bursts.
+        g9Index += 1
+        let kc = event.getIntegerValueField(.keyboardEventKeycode)
+        let sender = event.getIntegerValueField(CGEventField(rawValue: 87)!)
+        log("g9 #\(g9Index) raw=\(raw) kc=\(kc) flags=0x\(String(event.flags.rawValue, radix: 16)) sender=\(sender)")
+        return Unmanaged.passUnretained(event)
+    }
     switch raw {
     case 5:
         // mouseMoved: count only. (v8.4: the v8.3.2 pointer-movement tail
@@ -1575,9 +1657,16 @@ let probeCallback: CGEventTapCallBack = { proxy, type, event, refcon in
                 // The one event logged before the crash showed touches=0. Per the
                 // one-crash rule the whole touches path is removed, not retried.
             }
-            log("probe evt raw=\(raw) #\(c)\(nsInfo) \(fieldDump(event))")
+            // v9-gesture-probe: any OTHER type also lands in the g9 line
+            // family (full 0...130 field dump), under the rolling throttle.
+            g9Index += 1
+            let btn = event.getIntegerValueField(.mouseEventButtonNumber)
+            let click = event.getIntegerValueField(.mouseEventClickState)
+            let sender = event.getIntegerValueField(CGEventField(rawValue: 87)!)
+            let loc = event.location
+            log("g9 #\(g9Index) raw=\(raw) cnt=\(c) ts=\(event.timestamp) flags=0x\(String(event.flags.rawValue, radix: 16)) sender=\(sender) loc=(\(Int(loc.x)),\(Int(loc.y))) btn=\(btn) click=\(click)\(nsInfo) \(g9FieldDump(event))")
         } else if c % 500 == 0 {
-            log("probe evt raw=\(raw) count=\(c) (detail throttled)")
+            log("g9 raw=\(raw) count=\(c) (detail throttled)")
         }
         return Unmanaged.passUnretained(event)
     }
@@ -1593,8 +1682,8 @@ guard let tap = CGEvent.tapCreate(tap: CGEventTapLocation(rawValue: 0)!,
     exit(1)
 }
 mainTapPort = tap
-log("capsbridge v8.7.2 tap created (press-trigger, TIS + kana/eisu absolute, scrollbridge active)")
-log("scrollbridge probe tap created")
+log("capsbridge v10-prod tap created (press-trigger, TIS + kana/eisu absolute, scrollbridge v8.7.2 active, probe logging OFF)")
+if probeEnabled { log("scrollbridge probe tap created") }
 if let list = TISCreateInputSourceList(nil, false)?.takeRetainedValue() as? [TISInputSource] {
     for s in list { log("source: \(sourceID(s))") }
 }
@@ -1606,7 +1695,7 @@ CGEvent.tapEnable(tap: tap, enable: true)
 // including raw 29 = gesture, which the Swift enum does not expose).
 var probeMask: CGEventMask = 0
 for i in 1...38 { probeMask |= (CGEventMask(1) << CGEventMask(i)) }
-if let ptap = CGEvent.tapCreate(tap: CGEventTapLocation(rawValue: 0)!,
+if probeEnabled, let ptap = CGEvent.tapCreate(tap: CGEventTapLocation(rawValue: 0)!,
                                 place: CGEventTapPlacement(rawValue: 0)!,
                                 options: CGEventTapOptions(rawValue: 1)!, // listenOnly
                                 eventsOfInterest: probeMask,
@@ -1616,20 +1705,22 @@ if let ptap = CGEvent.tapCreate(tap: CGEventTapLocation(rawValue: 0)!,
     let psrc = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, ptap, 0)
     CFRunLoopAddSource(CFRunLoopGetCurrent(), psrc, .commonModes)
     CGEvent.tapEnable(tap: ptap, enable: true)
-    log("v8.7.1 probe tap created (listen-only, mask bits 1..38)")
-} else {
-    log("v8.7.1 probe TAP CREATE FAILED")
+    log("v9-gesture-probe probe tap created (listen-only, mask bits 1..38)")
+} else if probeEnabled {
+    log("v9-gesture-probe probe TAP CREATE FAILED")
 }
 
 // v6-probe-gesture: NSEvent global monitor as a second, independent observation
 // path for gesture-family events (delivered as NSEvent, not raw CGEvent).
-nsMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.gesture, .magnify, .swipe, .rotate, .beginGesture, .endGesture, .smartMagnify, .pressure]) { ev in
-    var extra = ""
-    if ev.type == .magnify { extra += " mag=\(String(format: "%.4f", ev.magnification))" }
-    if ev.type == .rotate { extra += " rot=\(String(format: "%.2f", ev.rotation))" }
-    log("nsmon type=\(ev.type.rawValue) subtype=\(ev.subtype.rawValue)\(extra) dx=\(String(format: "%.3f", ev.deltaX)) dy=\(String(format: "%.3f", ev.deltaY))")
+if probeEnabled {
+    nsMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.gesture, .magnify, .swipe, .rotate, .beginGesture, .endGesture, .smartMagnify, .pressure]) { ev in
+        var extra = ""
+        if ev.type == .magnify { extra += " mag=\(String(format: "%.4f", ev.magnification))" }
+        if ev.type == .rotate { extra += " rot=\(String(format: "%.2f", ev.rotation))" }
+        log("nsmon type=\(ev.type.rawValue) subtype=\(ev.subtype.rawValue)\(extra) dx=\(String(format: "%.3f", ev.deltaX)) dy=\(String(format: "%.3f", ev.deltaY))")
+    }
+    log(nsMonitor != nil ? "v9-gesture-probe nsmon registered" : "v9-gesture-probe nsmon FAILED (nil)")
 }
-log(nsMonitor != nil ? "v8.7.1 nsmon registered" : "v8.7.1 nsmon FAILED (nil)")
 
 // v8.3.1 vsync anchor: create the display link for the main display, record
 // its nominal period, and start it. Callbacks are sparse in this CLI
@@ -1677,6 +1768,6 @@ sbTimerThread.name = "scrollbridge-timer"
 sbTimerThread.qualityOfService = .userInteractive
 sbTimerThread.start()
 _ = sbRefreshKillSwitch()
-log("scrollbridge v8.7.2 active: pacing=\(String(format: "%.0f", 1000.0 / sbTickMs))Hz (tick \(String(format: "%.2f", sbTickMs))ms) cancel=touch-follow, v8.7.2 = v8.7.1 PLUS the silence fallback REMOVED (tails start ONLY on UC's sp=4 close, logged trigger=close; >=50ms silence retires the swipe and logs 'momentum synth suppressed trigger=silence' for would-have-tailed cases; close-path gate failures retire + log skipped trigger=close; needsClose machinery deleted; see v8.7.2 header for the full-day measurement: 1,822/2,244 gestures end with sp=4, no-close endings always reach |fpd|~0, 148 phantom silence tails/day) — v8.7.1 config was: v8.7 PLUS the DeltaAxis write-order fix (DA first, native-shaped d via sbLineDelta, debug-gated sbVerifyRewrite read-backs; see v8.7.1 header) — v8.7 config was: v8.6 config PLUS the slow-regime smoothing stage (see v8.7 header: per-axis cumulative redistribution BEFORE taper/prog gain, effective-fpd + pd channels, gamma = 1 - w*(1-0.5), w = 1 - smoothstep(2,4,key fpd), bit-identical pass-through at key >= 4 fpd, residual flushed onto the closing event so per-gesture sums are exact, debug smooth lines under scrollbridge.debug, scrollamp sm= marker) with the v8.5 native-model tail UNCHANGED (span-normalized v0 over last ~50ms capped at 1.5x window peak, gate >= \(sbMinTailVelFpd) fpd, first tick full v0, velocity-dependent decay anchors 0.920@0/0.926@2/0.933@3.5/0.945@>=5 per 17ms, native creep end below 0.9 fpd ratio 0.94 floor 0.10 cap 0.45s, 2.5s backstop) + Track A touch-phase progressive gain (fit on 13 native vs 68 UC captured swipes, binned rising step-ratio L1 0.289 raw -> 0.271 fitted: scalar on max|pd|, x1.00 at |pd|<=14, linear to cap x1.30 at |pd|>=160, multiplied with the UNCHANGED v8.4.1 taper x1.75@0 -> x1.0@14 which alone governs |pd|<=14; scrollamp lines carry m/taper/prog/key) + estimator reads POST-GAIN deltas (delivered values; native calibration basis is post-gain emitted rates) + Track B pacing as logged in this line's pacing= field (240Hz candidate vs v8.5's 120Hz baseline: end-line intMs mean~9.1 within3ms~73% over 39 tails; tight30 metric added for cross-rate comparison; timer poll 1ms); v8.4.2 touch-follow cancel UNCHANGED (any real UC scroll event during a tail cancels it at first contact: nonzero reason=new-scroll-delta, zero-delta reason=touch-follow; key reason=key; no End frame on cancel, no grace), momentum synth template-copy (Mos) + IOHIDEvent sync (SR/MMF, dlsym SPI) + fractional-fpd sub-pixel accumulator, write order DA->FPD->PD, synth posts at CURRENT pointer location (v8.3.2 fix), fresh mach timestamps, close-event trigger ONLY (v8.7.2; the 50ms silence fallback described in older headers is removed), generation guard drops timer posts collected before a cancel, end logs carry v0+ticks+dur+total+intMs, kill switch ~/Applications/syskey-probe/scrollbridge.off, per-tick debug via ~/Applications/syskey-probe/scrollbridge.debug")
+log("scrollbridge v9-gesture-probe active (v8.7.2 config, production behavior unchanged): pacing=\(String(format: "%.0f", 1000.0 / sbTickMs))Hz (tick \(String(format: "%.2f", sbTickMs))ms) cancel=touch-follow, v8.7.2 = v8.7.1 PLUS the silence fallback REMOVED (tails start ONLY on UC's sp=4 close, logged trigger=close; >=50ms silence retires the swipe and logs 'momentum synth suppressed trigger=silence' for would-have-tailed cases; close-path gate failures retire + log skipped trigger=close; needsClose machinery deleted; see v8.7.2 header for the full-day measurement: 1,822/2,244 gestures end with sp=4, no-close endings always reach |fpd|~0, 148 phantom silence tails/day) — v8.7.1 config was: v8.7 PLUS the DeltaAxis write-order fix (DA first, native-shaped d via sbLineDelta, debug-gated sbVerifyRewrite read-backs; see v8.7.1 header) — v8.7 config was: v8.6 config PLUS the slow-regime smoothing stage (see v8.7 header: per-axis cumulative redistribution BEFORE taper/prog gain, effective-fpd + pd channels, gamma = 1 - w*(1-0.5), w = 1 - smoothstep(2,4,key fpd), bit-identical pass-through at key >= 4 fpd, residual flushed onto the closing event so per-gesture sums are exact, debug smooth lines under scrollbridge.debug, scrollamp sm= marker) with the v8.5 native-model tail UNCHANGED (span-normalized v0 over last ~50ms capped at 1.5x window peak, gate >= \(sbMinTailVelFpd) fpd, first tick full v0, velocity-dependent decay anchors 0.920@0/0.926@2/0.933@3.5/0.945@>=5 per 17ms, native creep end below 0.9 fpd ratio 0.94 floor 0.10 cap 0.45s, 2.5s backstop) + Track A touch-phase progressive gain (fit on 13 native vs 68 UC captured swipes, binned rising step-ratio L1 0.289 raw -> 0.271 fitted: scalar on max|pd|, x1.00 at |pd|<=14, linear to cap x1.30 at |pd|>=160, multiplied with the UNCHANGED v8.4.1 taper x1.75@0 -> x1.0@14 which alone governs |pd|<=14; scrollamp lines carry m/taper/prog/key) + estimator reads POST-GAIN deltas (delivered values; native calibration basis is post-gain emitted rates) + Track B pacing as logged in this line's pacing= field (240Hz candidate vs v8.5's 120Hz baseline: end-line intMs mean~9.1 within3ms~73% over 39 tails; tight30 metric added for cross-rate comparison; timer poll 1ms); v8.4.2 touch-follow cancel UNCHANGED (any real UC scroll event during a tail cancels it at first contact: nonzero reason=new-scroll-delta, zero-delta reason=touch-follow; key reason=key; no End frame on cancel, no grace), momentum synth template-copy (Mos) + IOHIDEvent sync (SR/MMF, dlsym SPI) + fractional-fpd sub-pixel accumulator, write order DA->FPD->PD, synth posts at CURRENT pointer location (v8.3.2 fix), fresh mach timestamps, close-event trigger ONLY (v8.7.2; the 50ms silence fallback described in older headers is removed), generation guard drops timer posts collected before a cancel, end logs carry v0+ticks+dur+total+intMs, kill switch ~/Applications/syskey-probe/scrollbridge.off, per-tick debug via ~/Applications/syskey-probe/scrollbridge.debug")
 
 CFRunLoopRun()
